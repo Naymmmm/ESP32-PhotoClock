@@ -12,9 +12,11 @@ ESP32 photo clock using a 2.8" ILI9341 display + SD card.
 ## Setup
 1. Put images (.jpg/.jpeg) on SD root
 2. Create `/wifi.txt` on SD:
-   SSID=yourwifi
-   PASS=yourpass
-   TZ=AEST-10AEDT,M10.1.0/2,M4.1.0/3
+```
+SSID=yourwifi
+PASS=yourpass
+TZ=AEST-10AEDT,M10.1.0/2,M4.1.0/3
+```
 3. Flash the sketch
 
 ## Notes
