@@ -31,6 +31,11 @@ static const int IMG_X  = TIME_W;
 static const int IMG_W  = SCREEN_W - TIME_W;
 static const int IMG_H  = SCREEN_H;
 
+// --- slideshow ---
+static bool slideshowEnabled = false;
+static uint32_t slideshowIntervalMs = 10 * 1000; // 10s default
+static uint32_t lastSlideMs = 0;
+
 // ---------------- Limits (discard too big) ----------------
 // Reject uploads larger than this (bytes).
 // Tune based on your patience and SD speed.
@@ -82,6 +87,19 @@ static String uploadStatus = "OK";
 
 // ---------------- Small helpers ----------------
 static inline uint16_t panelBg() { return tft.color565(15, 15, 25); }
+
+bool isSafeFilename(const String& f) {
+  if (f.length() == 0) return false;
+  if (f.indexOf("..") >= 0) return false;
+  if (f.indexOf('/') >= 0) return false;
+  if (f.indexOf('\\') >= 0) return false;
+  // Optional: reject weird control chars
+  for (size_t i = 0; i < f.length(); i++) {
+    char c = f[i];
+    if ((unsigned char)c < 32) return false;
+  }
+  return true;
+}
 
 static void safeYield() { delay(0); }
 
@@ -186,7 +204,21 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    .muted{ color: rgba(255,255,255,.55); font-size: 12px; }
+    .del{
+    position:absolute;
+    top:8px; right:8px;
+    border: 1px solid rgba(255,120,140,.35);
+    background: rgba(0,0,0,.55);
+    color:#ffd0d8;
+    padding: 6px 8px;
+    border-radius: 10px;
+    font-weight: 800;
+    font-size: 12px;
+    cursor:pointer;
+    backdrop-filter: blur(6px);
+  }
+  .del:hover{ background: rgba(255,80,110,.18); }
+  .muted{ color: rgba(255,255,255,.55); font-size: 12px; }
   </style>
 </head>
 <body>
@@ -197,6 +229,7 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(
       <button class="btn secondary" onclick="cmd('/prev')">Prev</button>
       <button class="btn secondary" onclick="cmd('/next')">Next</button>
       <button class="btn" onclick="refresh()">Refresh</button>
+      <button class="btn" id="ssBtn" onclick="toggleSlideshow()">SLIDESHOW: OFF</button>
     </div>
   </div>
 
@@ -232,6 +265,38 @@ async function refresh(){
   await loadGallery();
 }
 
+let slideshow = false;
+let slideMs = 10000;
+
+async function toggleSlideshow(){
+  const path = slideshow ? '/slideshow/off' : '/slideshow/on';
+  await fetch(path);
+  await pollInfo();
+}
+
+async function setIntervalMs(ms){
+  await fetch('/slideshow/interval?ms=' + ms);
+  await pollInfo();
+}
+
+async function pollInfo(){
+  try{
+    const r = await fetch('/info');
+    const j = await r.json();
+
+    slideshow = !!j.slideshow;
+    slideMs = j.slideMs || 10000;
+
+    const b = document.getElementById('ssBtn');
+    if (b) b.textContent = `SLIDESHOW: ${slideshow ? 'ON' : 'OFF'}`;
+
+    // (optional) update your HUD text too if you have one
+  }catch(e){}
+}
+
+setInterval(pollInfo, 1500);
+pollInfo();
+
 elFile.addEventListener('change', async ()=>{
   const file = elFile.files[0];
   if(!file) return;
@@ -262,23 +327,37 @@ async function loadGallery(){
 
     elGallery.innerHTML = '';
     files.forEach(f=>{
-      const enc = encodeURIComponent(f);
+  const enc = encodeURIComponent(f);
 
-      const d = document.createElement('div');
-      d.className = 'thumb';
-      d.onclick = () => fetch('/show/' + enc);
+  const d = document.createElement('div');
+  d.className = 'thumb';
+  d.onclick = () => fetch('/show/' + enc);
 
-      const img = document.createElement('img');
-      img.src = '/thumb/' + enc;
+  const img = document.createElement('img');
+  img.src = '/thumb/' + enc;
 
-      const cap = document.createElement('div');
-      cap.className = 'cap';
-      cap.textContent = f;
+  const cap = document.createElement('div');
+  cap.className = 'cap';
+  cap.textContent = f;
 
-      d.appendChild(img);
-      d.appendChild(cap);
-      elGallery.appendChild(d);
-    });
+  const del = document.createElement('button');
+  del.className = 'del';
+  del.textContent = 'DEL';
+  del.onclick = async (e) => {
+    e.stopPropagation(); // don't trigger show()
+    if(!confirm(`Delete "${f}"?`)) return;
+    const r = await fetch('/delete/' + enc);
+    const t = await r.text();
+    setStatus(t, r.ok);
+    await loadGallery();
+  };
+
+  d.appendChild(img);
+  d.appendChild(cap);
+  d.appendChild(del);
+  elGallery.appendChild(d);
+});
+
 
     setStatus('Ready.');
   }catch(e){
@@ -387,6 +466,16 @@ void loop() {
     pendingImageIndex = -1;
     renderImageNow(idx);
   }
+
+  // --- slideshow advance ---
+  if (slideshowEnabled && imageCount > 0 && !isRendering) {
+    uint32_t now = millis();
+    if (now - lastSlideMs >= slideshowIntervalMs) {
+      lastSlideMs = now;
+      requestShowImage((currentImageIndex + 1) % imageCount);
+    }
+  }
+
 
   // --- smooth seconds bar (30 fps) ---
   static uint32_t lastBarMs = 0;
@@ -842,12 +931,40 @@ void setupWebServer() {
     server.send_P(200, "text/html; charset=utf-8", INDEX_HTML);
   });
 
+  server.on("/slideshow/on", HTTP_GET, []() {
+  slideshowEnabled = true;
+  lastSlideMs = millis();
+  server.send(200, "text/plain", "OK");
+});
+
+server.on("/slideshow/off", HTTP_GET, []() {
+  slideshowEnabled = false;
+  server.send(200, "text/plain", "OK");
+});
+
+// optional: set interval: /slideshow/interval?ms=5000
+server.on("/slideshow/interval", HTTP_GET, []() {
+  if (server.hasArg("ms")) {
+    uint32_t ms = (uint32_t)server.arg("ms").toInt();
+    // clamp to sane range
+    if (ms < 1000) ms = 1000;
+    if (ms > 600000) ms = 600000; // 10 min
+    slideshowIntervalMs = ms;
+    lastSlideMs = millis();
+    server.send(200, "text/plain", "OK");
+    return;
+  }
+  server.send(400, "text/plain", "Missing ms");
+});
+
   server.on("/info", HTTP_GET, []() {
     String json = "{";
     json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
     json += "\"heap\":" + String(ESP.getFreeHeap()) + ",";
     json += "\"images\":" + String(imageCount) + ",";
     json += "\"current\":\"" + String(imageCount ? imageFiles[currentImageIndex] : "") + "\"";
+    json += ",\"slideshow\":" + String(slideshowEnabled ? "true" : "false");
+    json += ",\"slideMs\":" + String(slideshowIntervalMs);
     json += "}";
     server.send(200, "application/json", json);
   });
@@ -933,6 +1050,47 @@ bool handleDynamicRoutes() {
     img.close();
     return true;
   }
+
+  if (uri.startsWith("/delete/")) {
+    String f = uri.substring(strlen("/delete/"));
+    f = WebServer::urlDecode(f);
+
+    if (!isSafeFilename(f)) {
+      server.send(400, "text/plain", "Bad filename");
+      return true;
+    }
+
+    String path = "/" + f;
+    if (!SD.exists(path)) {
+      server.send(404, "text/plain", "Not found");
+      return true;
+    }
+
+    // If we're deleting the currently shown image, clear it first (optional)
+    if (imageCount > 0 && currentImageIndex >= 0 && currentImageIndex < imageCount) {
+      if (imageFiles[currentImageIndex] == f) {
+        tft.fillRect(IMG_X, 0, IMG_W, IMG_H, TFT_BLACK);
+        pendingImageIndex = -1;
+      }
+    }
+
+    bool ok = SD.remove(path);
+    scanImages();
+
+    // keep currentImageIndex in range
+    if (imageCount == 0) {
+      currentImageIndex = 0;
+      pendingImageIndex = -1;
+    } else {
+      if (currentImageIndex >= imageCount) currentImageIndex = imageCount - 1;
+      // if we deleted what was showing, show something else
+      requestShowImage(currentImageIndex);
+    }
+
+    server.send(ok ? 200 : 500, "text/plain", ok ? "Deleted" : "Delete failed");
+    return true;
+  }
+
 
   return false;
 }
